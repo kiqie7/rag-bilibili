@@ -25,6 +25,11 @@
             <p>状态为 SUCCESS，可直接创建会话和问答。</p>
           </div>
           <div class="surface-strong stat-card">
+            <div class="eyebrow">Importing</div>
+            <strong>{{ importingCount }}</strong>
+            <p>后台任务仍在处理的视频数量。</p>
+          </div>
+          <div class="surface-strong stat-card">
             <div class="eyebrow">Failed</div>
             <strong>{{ failedCount }}</strong>
             <p>状态为 FAILED，建议查看失败原因后删除重试。</p>
@@ -121,7 +126,7 @@
 
 <script setup>
 import { ElMessage, ElMessageBox } from "element-plus";
-import { computed, ref } from "vue";
+import { computed, onUnmounted, ref } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 
 import AppShell from "../components/AppShell.vue";
@@ -142,6 +147,7 @@ const keyword = ref("");
 const detailVisible = ref(false);
 const detailLoading = ref(false);
 const selectedVideo = ref(null);
+let refreshTimer = null;
 
 const filteredVideos = computed(() => {
   const query = keyword.value.toLowerCase();
@@ -156,15 +162,21 @@ const filteredVideos = computed(() => {
 });
 
 const readyCount = computed(() => videos.value.filter((item) => item.status === "SUCCESS").length);
+const importingCount = computed(() => videos.value.filter((item) => item.status === "IMPORTING").length);
 const failedCount = computed(() => videos.value.filter((item) => item.status === "FAILED").length);
 
 loadVideos();
+
+onUnmounted(() => {
+  clearRefreshTimer();
+});
 
 function statusMeta(status) {
   return VIDEO_STATUS_META[status] || { label: status || "--", tone: "warning" };
 }
 
 async function loadVideos() {
+  clearRefreshTimer();
   loading.value = true;
   inlineError.value = "";
   try {
@@ -173,6 +185,22 @@ async function loadVideos() {
     inlineError.value = notifyError(error).message;
   } finally {
     loading.value = false;
+    scheduleImportingRefresh();
+  }
+}
+
+function scheduleImportingRefresh() {
+  if (importingCount.value > 0) {
+    refreshTimer = window.setTimeout(() => {
+      loadVideos();
+    }, 2000);
+  }
+}
+
+function clearRefreshTimer() {
+  if (refreshTimer) {
+    window.clearTimeout(refreshTimer);
+    refreshTimer = null;
   }
 }
 

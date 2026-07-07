@@ -139,6 +139,34 @@ function delay(ms = 220) {
   });
 }
 
+function toImportTask(video) {
+  return {
+    taskId: video.id,
+    videoId: video.id,
+    bvid: video.bvid,
+    status: video.status,
+    failReason: video.failReason,
+    createTime: video.importTime,
+    video: { ...video },
+  };
+}
+
+function completeDevImportLater(videoId) {
+  window.setTimeout(() => {
+    const db = readDatabase();
+    const video = db.videos.find((item) => item.id === Number(videoId));
+    if (!video || video.status !== "IMPORTING") {
+      return;
+    }
+    video.title = `开发模式视频 ${video.bvid}`;
+    video.description = "该记录由前端本地开发模式生成，用于测试导入任务轮询、会话和问答流程。";
+    video.chunkCount = 24 + Math.floor(Math.random() * 24);
+    video.status = "SUCCESS";
+    video.failReason = null;
+    writeDatabase(db);
+  }, 1800);
+}
+
 function buildAssistantReply(session, prompt) {
   const baseReply =
     session.sessionType === "SINGLE_VIDEO"
@@ -165,17 +193,28 @@ export const devServer = {
     const video = {
       id: db.nextVideoId++,
       bvid,
-      title: `开发模式视频 ${bvid}`,
-      description: "该记录由前端本地开发模式生成，用于测试导入、会话和问答流程。",
-      chunkCount: 24 + Math.floor(Math.random() * 24),
+      title: `导入任务 ${bvid}`,
+      description: null,
+      chunkCount: 0,
       importTime: nowString(),
-      status: "SUCCESS",
+      status: "IMPORTING",
       failReason: null,
     };
 
     db.videos.unshift(video);
     writeDatabase(db);
-    return video;
+    completeDevImportLater(video.id);
+    return toImportTask(video);
+  },
+
+  async getImportTask(taskId) {
+    await delay();
+    const db = readDatabase();
+    const video = db.videos.find((item) => item.id === Number(taskId));
+    if (!video) {
+      throw createError(ERROR_CODES.VIDEO_NOT_FOUND, "导入任务不存在或已被删除。");
+    }
+    return toImportTask(video);
   },
 
   async listVideos() {

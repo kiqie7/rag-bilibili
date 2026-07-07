@@ -9,6 +9,12 @@ export const videosApi = {
     }
     return http.post("/videos", payload);
   },
+  importTask(taskId) {
+    if (isDeveloperModeEnabled()) {
+      return devServer.getImportTask(taskId);
+    }
+    return http.get(`/videos/import-tasks/${taskId}`);
+  },
   list() {
     if (isDeveloperModeEnabled()) {
       return devServer.listVideos();

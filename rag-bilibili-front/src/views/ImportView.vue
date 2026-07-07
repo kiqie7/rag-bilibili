@@ -75,13 +75,23 @@
             </p>
           </div>
           <div v-if="result" class="surface-strong card-section">
-            <strong>导入结果</strong>
+            <strong>导入任务</strong>
             <div class="top-gap flow-meta">
-              <StatusPill :label="result.status || 'SUCCESS'" tone="success" />
+              <StatusPill :label="statusMeta(result.status).label" :tone="statusMeta(result.status).tone" />
+              <span class="badge-inline">任务 {{ result.taskId }}</span>
               <span class="badge-inline code-text">{{ result.bvid }}</span>
             </div>
-            <p class="card-caption top-gap">{{ result.title }}</p>
-            <p class="card-caption">内容片段 {{ result.chunkCount }} / 时间: {{ formatDateTime(result.importTime) }}</p>
+            <p class="card-caption top-gap">{{ result.video?.title || "导入任务已创建，正在后台处理。" }}</p>
+            <p class="card-caption">
+              内容片段 {{ result.video?.chunkCount ?? 0 }} / 时间: {{ formatDateTime(result.createTime || result.video?.importTime) }}
+            </p>
+            <el-alert
+              v-if="result.status === 'FAILED' && result.failReason"
+              class="top-gap"
+              type="warning"
+              :title="result.failReason"
+              show-icon
+            />
             <div class="toolbar top-gap">
               <RouterLink to="/videos">
                 <el-button type="primary" plain>查看视频列表</el-button>
@@ -96,21 +106,25 @@
 
 <script setup>
 import { ElMessage } from "element-plus";
-import { reactive, ref, watch } from "vue";
-import { RouterLink } from "vue-router";
+import { onUnmounted, reactive, ref, watch } from "vue";
+import { RouterLink, useRouter } from "vue-router";
 
 import AppShell from "../components/AppShell.vue";
 import StatusPill from "../components/StatusPill.vue";
 import { videosApi } from "../api/videos";
+import { VIDEO_STATUS_META } from "../constants/options";
 import { formatDateTime } from "../utils/format";
 import { notifyError } from "../utils/error";
 
 const STORAGE_KEY = "rag-bilibili-credentials";
+const POLL_INTERVAL_MS = 1500;
 
+const router = useRouter();
 const inlineError = ref("");
 const submitting = ref(false);
 const requestState = ref("等待提交。");
 const result = ref(null);
+let pollTimer = null;
 const form = reactive({
   bvidOrUrl: "",
   sessdata: "",
@@ -127,6 +141,14 @@ watch(
   },
   { deep: true }
 );
+
+onUnmounted(() => {
+  clearPollTimer();
+});
+
+function statusMeta(status) {
+  return VIDEO_STATUS_META[status] || { label: status || "--", tone: "warning" };
+}
 
 function saveCredentials() {
   const payload = {
@@ -163,6 +185,7 @@ function clearCredentials() {
 async function handleSubmit() {
   inlineError.value = "";
   result.value = null;
+  clearPollTimer();
 
   if (!form.bvidOrUrl || !form.sessdata || !form.biliJct || !form.buvid3) {
     inlineError.value = "请完整填写 BV/URL 与 3 个凭证字段。";
@@ -170,17 +193,60 @@ async function handleSubmit() {
   }
 
   submitting.value = true;
-  requestState.value = "正在整理视频内容，请稍候。";
+  requestState.value = "正在提交导入任务。";
 
   try {
     result.value = await videosApi.importVideo(form);
-    requestState.value = "导入完成，返回结果已写入当前页面。";
-    ElMessage.success("导入成功");
+    requestState.value = `导入任务已创建，任务 ID：${result.value.taskId}。正在轮询处理状态。`;
+    ElMessage.success("导入任务已提交");
+    pollImportTask(result.value.taskId);
   } catch (error) {
     inlineError.value = notifyError(error).message;
-    requestState.value = "导入失败，请检查填写内容后重试。";
-  } finally {
+    requestState.value = "导入任务提交失败，请检查填写内容后重试。";
     submitting.value = false;
+  }
+}
+
+async function pollImportTask(taskId) {
+  if (!taskId) {
+    inlineError.value = "后端未返回 taskId，无法轮询导入状态。";
+    requestState.value = "导入任务状态异常。";
+    submitting.value = false;
+    return;
+  }
+
+  try {
+    const task = await videosApi.importTask(taskId);
+    result.value = task;
+
+    if (task.status === "IMPORTING") {
+      requestState.value = `任务 ${task.taskId} 正在后台导入，稍后自动刷新状态。`;
+      pollTimer = window.setTimeout(() => pollImportTask(taskId), POLL_INTERVAL_MS);
+      return;
+    }
+
+    if (task.status === "SUCCESS") {
+      requestState.value = "导入成功，即将进入视频列表。";
+      submitting.value = false;
+      ElMessage.success("导入成功");
+      await router.push({ name: "videos" });
+      return;
+    }
+
+    inlineError.value = task.failReason || "导入任务执行失败。";
+    requestState.value = "导入失败，请查看失败原因后重试。";
+    submitting.value = false;
+  } catch (error) {
+    inlineError.value = notifyError(error).message;
+    requestState.value = "轮询导入任务失败，请稍后刷新视频列表确认状态。";
+    submitting.value = false;
+  }
+}
+
+function clearPollTimer() {
+  if (pollTimer) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
   }
 }
 </script>
