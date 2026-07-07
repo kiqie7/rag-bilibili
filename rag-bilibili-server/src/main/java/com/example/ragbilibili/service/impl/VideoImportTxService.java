@@ -10,6 +10,7 @@ import com.example.ragbilibili.mapper.ChunkMapper;
 import com.example.ragbilibili.mapper.VectorMappingMapper;
 import com.example.ragbilibili.mapper.VideoMapper;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -33,20 +34,24 @@ public class VideoImportTxService {
     private VectorMappingMapper vectorMappingMapper;
 
     @Transactional
-    public Video createImportingVideo(PreparedVideoImportData prepared, Long userId) {
-        Video existingVideo = videoMapper.selectByUserIdAndBvid(userId, prepared.getBvid());
+    public Video createImportingVideo(String bvid, Long userId) {
+        Video existingVideo = videoMapper.selectByUserIdAndBvid(userId, bvid);
         if (existingVideo != null) {
             throw new BusinessException(ErrorCode.VIDEO_ALREADY_EXISTS);
         }
 
         Video video = new Video();
         video.setUserId(userId);
-        video.setBvid(prepared.getBvid());
-        video.setTitle(prepared.getTitle());
-        video.setDescription(prepared.getDescription());
+        video.setBvid(bvid);
+        video.setTitle("导入任务 " + bvid);
+        video.setDescription(null);
         video.setStatus(VideoStatus.IMPORTING.getCode());
         video.setImportTime(LocalDateTime.now());
-        videoMapper.insert(video);
+        try {
+            videoMapper.insert(video);
+        } catch (DataIntegrityViolationException e) {
+            throw new BusinessException(ErrorCode.VIDEO_ALREADY_EXISTS);
+        }
         return video;
     }
 
@@ -89,6 +94,8 @@ public class VideoImportTxService {
             vectorMappingMapper.batchInsert(mappings);
         }
 
+        video.setTitle(prepared.getTitle());
+        video.setDescription(prepared.getDescription());
         video.setStatus(VideoStatus.SUCCESS.getCode());
         video.setFailReason(null);
         videoMapper.update(video);

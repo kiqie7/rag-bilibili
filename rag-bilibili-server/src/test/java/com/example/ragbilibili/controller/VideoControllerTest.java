@@ -2,6 +2,7 @@ package com.example.ragbilibili.controller;
 
 import com.example.ragbilibili.auth.AuthSessionManager;
 import com.example.ragbilibili.dto.request.ImportVideoRequest;
+import com.example.ragbilibili.dto.response.ImportVideoTaskResponse;
 import com.example.ragbilibili.dto.response.VideoResponse;
 import com.example.ragbilibili.service.VideoService;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -51,13 +52,20 @@ class VideoControllerTest {
         request.setBiliJct("test_bili_jct");
         request.setBuvid3("test_buvid3");
 
-        VideoResponse response = new VideoResponse();
-        response.setId(1L);
+        VideoResponse video = new VideoResponse();
+        video.setId(1L);
+        video.setBvid("BV1xx411c7mD");
+        video.setTitle("导入任务 BV1xx411c7mD");
+        video.setDescription(null);
+        video.setStatus("IMPORTING");
+        video.setChunkCount(0);
+
+        ImportVideoTaskResponse response = new ImportVideoTaskResponse();
+        response.setTaskId(1L);
+        response.setVideoId(1L);
         response.setBvid("BV1xx411c7mD");
-        response.setTitle("测试视频");
-        response.setDescription("测试描述");
-        response.setStatus("SUCCESS");
-        response.setChunkCount(10);
+        response.setStatus("IMPORTING");
+        response.setVideo(video);
 
         when(videoService.importVideo(any(ImportVideoRequest.class), eq(1L))).thenReturn(response);
 
@@ -67,10 +75,29 @@ class VideoControllerTest {
                         .content(objectMapper.writeValueAsString(request)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.taskId").value(1))
+                .andExpect(jsonPath("$.data.videoId").value(1))
                 .andExpect(jsonPath("$.data.bvid").value("BV1xx411c7mD"))
-                .andExpect(jsonPath("$.data.title").value("测试视频"))
-                .andExpect(jsonPath("$.data.status").value("SUCCESS"))
-                .andExpect(jsonPath("$.data.chunkCount").value(10));
+                .andExpect(jsonPath("$.data.status").value("IMPORTING"))
+                .andExpect(jsonPath("$.data.video.chunkCount").value(0));
+    }
+
+    @Test
+    void testGetImportTask() throws Exception {
+        ImportVideoTaskResponse response = new ImportVideoTaskResponse();
+        response.setTaskId(1L);
+        response.setVideoId(1L);
+        response.setBvid("BV1xx411c7mD");
+        response.setStatus("SUCCESS");
+
+        when(videoService.getImportTask(1L, 1L)).thenReturn(response);
+
+        mockMvc.perform(get("/api/videos/import-tasks/1")
+                        .header("Authorization", "Bearer mocked.satoken.token"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.taskId").value(1))
+                .andExpect(jsonPath("$.data.status").value("SUCCESS"));
     }
 
     @Test

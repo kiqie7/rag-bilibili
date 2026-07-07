@@ -24,4 +24,16 @@ class TaskExecutorConfigTest {
         assertEquals(true, ReflectionTestUtils.getField(executor, "waitForTasksToCompleteOnShutdown"));
         assertInstanceOf(ThreadPoolExecutor.CallerRunsPolicy.class, executor.getThreadPoolExecutor().getRejectedExecutionHandler());
     }
+
+    @Test
+    void shouldCreateVideoImportTaskExecutorWithExpectedSettings() {
+        ThreadPoolTaskExecutor executor = assertInstanceOf(ThreadPoolTaskExecutor.class, config.videoImportTaskExecutor());
+
+        assertEquals(2, executor.getCorePoolSize());
+        assertEquals(4, executor.getMaxPoolSize());
+        assertEquals(50, executor.getQueueCapacity());
+        assertEquals("video-import-", executor.getThreadNamePrefix());
+        assertEquals(true, ReflectionTestUtils.getField(executor, "waitForTasksToCompleteOnShutdown"));
+        assertInstanceOf(ThreadPoolExecutor.AbortPolicy.class, executor.getThreadPoolExecutor().getRejectedExecutionHandler());
+    }
 }

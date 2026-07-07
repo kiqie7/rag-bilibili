@@ -3,9 +3,11 @@ package com.example.ragbilibili.service.impl;
 import com.alibaba.cloud.ai.reader.bilibili.BilibiliCredentials;
 import com.alibaba.cloud.ai.reader.bilibili.BilibiliDocumentReader;
 import com.alibaba.cloud.ai.reader.bilibili.BilibiliResource;
+import com.alibaba.cloud.ai.reader.bilibili.BilibiliVideoInfoCache;
 import com.example.ragbilibili.vectorstore.dashvector.DashVectorStore;
 import com.example.ragbilibili.config.SubtitleProbeProperties;
 import com.example.ragbilibili.dto.request.ImportVideoRequest;
+import com.example.ragbilibili.dto.response.ImportVideoTaskResponse;
 import com.example.ragbilibili.dto.response.VideoResponse;
 import com.example.ragbilibili.entity.Video;
 import com.example.ragbilibili.enums.VideoStatus;
@@ -15,6 +17,8 @@ import com.example.ragbilibili.mapper.ChunkMapper;
 import com.example.ragbilibili.mapper.VideoMapper;
 import com.example.ragbilibili.probe.PlaywrightSubtitleProbeService;
 import com.example.ragbilibili.probe.SubtitleProbeResult;
+import com.example.ragbilibili.redis.RedisImportLockService;
+import com.example.ragbilibili.redis.RedisUserRateLimiter;
 import com.example.ragbilibili.service.VideoService;
 import com.example.ragbilibili.transformer.SubtitleCleaningTransformer;
 import com.example.ragbilibili.util.BVIDParser;
@@ -24,12 +28,15 @@ import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.transformer.splitter.TokenTextSplitter;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.core.task.TaskExecutor;
 import org.springframework.stereotype.Service;
 
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 @Service
@@ -69,16 +76,92 @@ public class VideoServiceImpl implements VideoService {
     @Autowired
     private SubtitleProbeProperties subtitleProbeProperties;
 
+    @Autowired
+    @Qualifier("videoImportTaskExecutor")
+    private TaskExecutor videoImportTaskExecutor;
+
+    @Autowired
+    private RedisImportLockService redisImportLockService;
+
+    @Autowired
+    private RedisUserRateLimiter redisUserRateLimiter;
+
+    @Autowired
+    private BilibiliVideoInfoCache bilibiliVideoInfoCache;
+
     @Override
-    public VideoResponse importVideo(ImportVideoRequest request, Long userId) {
+    public ImportVideoTaskResponse importVideo(ImportVideoRequest request, Long userId) {
         String bvid = BVIDParser.parse(request.getBvidOrUrl());
-        Video video = null;
+        Video existingVideo = videoMapper.selectByUserIdAndBvid(userId, bvid);
+        if (existingVideo != null) {
+            return convertToTaskResponse(existingVideo);
+        }
+
+        String lockOwner = UUID.randomUUID().toString();
+        if (!redisImportLockService.tryLock(userId, bvid, lockOwner)) {
+            return existingImportTaskOrThrow(userId, bvid);
+        }
+
+        Video video;
+        try {
+            redisUserRateLimiter.checkVideoImport(userId);
+            video = videoImportTxService.createImportingVideo(bvid, userId);
+        } catch (BusinessException e) {
+            redisImportLockService.release(userId, bvid, lockOwner);
+            if (ErrorCode.VIDEO_ALREADY_EXISTS.getCode().equals(e.getCode())) {
+                return existingImportTaskOrThrow(userId, bvid);
+            }
+            throw e;
+        } catch (RuntimeException e) {
+            redisImportLockService.release(userId, bvid, lockOwner);
+            throw e;
+        }
+
+        try {
+            videoImportTaskExecutor.execute(() -> {
+                try {
+                    executeImportTask(request, userId, bvid, video);
+                } finally {
+                    redisImportLockService.release(userId, bvid, lockOwner);
+                }
+            });
+        } catch (RuntimeException e) {
+            log.error("视频导入任务提交失败: userId={}, bvid={}", userId, bvid, e);
+            videoStatusWriter.markFailed(video, "导入任务提交失败: " + e.getMessage());
+            redisImportLockService.release(userId, bvid, lockOwner);
+            throw new BusinessException(ErrorCode.VIDEO_IMPORT_FAILED);
+        }
+
+        log.info("视频导入任务已提交: userId={}, bvid={}, taskId={}", userId, bvid, video.getId());
+        return convertToTaskResponse(video);
+    }
+
+    private ImportVideoTaskResponse existingImportTaskOrThrow(Long userId, String bvid) {
+        Video existingVideo = videoMapper.selectByUserIdAndBvid(userId, bvid);
+        if (existingVideo != null) {
+            return convertToTaskResponse(existingVideo);
+        }
+        throw new BusinessException(
+                ErrorCode.VIDEO_ALREADY_EXISTS.getCode(),
+                "同一视频正在导入，请稍后查看任务状态"
+        );
+    }
+
+    @Override
+    public ImportVideoTaskResponse getImportTask(Long taskId, Long userId) {
+        Video video = videoMapper.selectById(taskId);
+        if (video == null || !video.getUserId().equals(userId)) {
+            throw new BusinessException(ErrorCode.VIDEO_NOT_FOUND);
+        }
+        return convertToTaskResponse(video);
+    }
+
+    private void executeImportTask(ImportVideoRequest request, Long userId, String bvid, Video video) {
         PreparedVideoImportData prepared = null;
         boolean vectorWritten = false;
 
         try {
             prepared = prepareImportData(request, userId, bvid);
-            video = videoImportTxService.createImportingVideo(prepared, userId);
 
             dashVectorStore.add(prepared.getIndexedDocuments());
             vectorWritten = true;
@@ -86,15 +169,10 @@ public class VideoServiceImpl implements VideoService {
             videoImportTxService.finalizeImportSuccess(video, userId, prepared);
 
             log.info("视频导入成功: userId={}, bvid={}, chunks={}", userId, bvid, prepared.getChunkPayloads().size());
-        } catch (BusinessException e) {
-            throw e;
         } catch (Exception e) {
             log.error("视频导入失败: userId={}, bvid={}", userId, bvid, e);
             handleImportFailure(video, prepared, vectorWritten, e);
-            throw new BusinessException(ErrorCode.VIDEO_IMPORT_FAILED);
         }
-
-        return convertToResponse(video);
     }
 
     @Override
@@ -254,6 +332,18 @@ public class VideoServiceImpl implements VideoService {
         return response;
     }
 
+    private ImportVideoTaskResponse convertToTaskResponse(Video video) {
+        ImportVideoTaskResponse response = new ImportVideoTaskResponse();
+        response.setTaskId(video.getId());
+        response.setVideoId(video.getId());
+        response.setBvid(video.getBvid());
+        response.setStatus(video.getStatus());
+        response.setFailReason(video.getFailReason());
+        response.setCreateTime(video.getImportTime().format(FORMATTER));
+        response.setVideo(convertToResponse(video));
+        return response;
+    }
+
     private boolean hasUsableSubtitleContent(List<Document> documents) {
         for (Document document : documents) {
             Object segmentCount = document.getMetadata().get(SUBTITLE_SEGMENT_COUNT);
@@ -284,7 +374,7 @@ public class VideoServiceImpl implements VideoService {
     }
 
     private List<Document> readDocuments(BilibiliResource resource) {
-        return new BilibiliDocumentReader(resource).get();
+        return new BilibiliDocumentReader(resource, bilibiliVideoInfoCache).get();
     }
 
     private List<Document> retryReadDocuments(BilibiliResource resource, String bvid) {

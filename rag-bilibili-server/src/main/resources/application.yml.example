@@ -13,6 +13,14 @@
     username: root
     password: your_password_here
 
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      database: ${REDIS_DATABASE:0}
+      timeout: 3s
+
   sql:
     init:
       mode: never
@@ -73,6 +81,15 @@ register:
   enabled: true
 
 rag:
+  redis:
+    video-import-lock-ttl: 2h
+    video-info-cache-ttl: 24h
+    video-import-rate-limit:
+      capacity: 3
+      window: 1m
+    chat-rate-limit:
+      capacity: 10
+      window: 1m
   subtitle-cleaning:
     max-window-size: 3
     conditional-expand-to-3: true

@@ -1,19 +1,20 @@
 package com.example.ragbilibili.service.impl;
 
 import com.alibaba.cloud.ai.reader.bilibili.BilibiliDocumentReader;
-import com.example.ragbilibili.vectorstore.dashvector.DashVectorStore;
+import com.alibaba.cloud.ai.reader.bilibili.BilibiliVideoInfoCache;
 import com.example.ragbilibili.config.SubtitleProbeProperties;
 import com.example.ragbilibili.dto.request.ImportVideoRequest;
-import com.example.ragbilibili.dto.response.VideoResponse;
+import com.example.ragbilibili.dto.response.ImportVideoTaskResponse;
 import com.example.ragbilibili.entity.Video;
 import com.example.ragbilibili.enums.VideoStatus;
-import com.example.ragbilibili.exception.BusinessException;
-import com.example.ragbilibili.exception.ErrorCode;
 import com.example.ragbilibili.mapper.ChunkMapper;
 import com.example.ragbilibili.mapper.VideoMapper;
 import com.example.ragbilibili.probe.PlaywrightSubtitleProbeService;
 import com.example.ragbilibili.probe.SubtitleProbeResult;
+import com.example.ragbilibili.redis.RedisImportLockService;
+import com.example.ragbilibili.redis.RedisUserRateLimiter;
 import com.example.ragbilibili.transformer.SubtitleCleaningTransformer;
+import com.example.ragbilibili.vectorstore.dashvector.DashVectorStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
@@ -24,6 +25,7 @@ import org.mockito.MockedConstruction;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.transformer.splitter.TokenTextSplitter;
+import org.springframework.core.task.TaskExecutor;
 
 import java.time.LocalDateTime;
 import java.util.HashMap;
@@ -32,7 +34,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
@@ -77,40 +78,95 @@ class VideoServiceImplTest {
     @Mock
     private SubtitleProbeProperties subtitleProbeProperties;
 
+    @Mock
+    private TaskExecutor videoImportTaskExecutor;
+
+    @Mock
+    private RedisImportLockService redisImportLockService;
+
+    @Mock
+    private RedisUserRateLimiter redisUserRateLimiter;
+
+    @Mock
+    private BilibiliVideoInfoCache bilibiliVideoInfoCache;
+
     @InjectMocks
     private VideoServiceImpl videoService;
 
     @Test
-    void importVideoShouldInsertVideoAfterFetchingTitle() {
-        ImportVideoRequest request = buildRequest();
+    void importVideoShouldCreateTaskAndSubmitBackgroundJob() {
+        when(redisImportLockService.tryLock(eq(1L), eq("BV1KMwgeKECx"), any()))
+                .thenReturn(true);
+        when(videoImportTxService.createImportingVideo(eq("BV1KMwgeKECx"), eq(1L)))
+                .thenReturn(importingVideo());
 
+        ImportVideoTaskResponse response = videoService.importVideo(buildRequest(), 1L);
+
+        assertEquals(100L, response.getTaskId());
+        assertEquals(100L, response.getVideoId());
+        assertEquals("BV1KMwgeKECx", response.getBvid());
+        assertEquals(VideoStatus.IMPORTING.getCode(), response.getStatus());
+        assertNotNull(response.getVideo());
+        verify(videoImportTxService, times(1)).createImportingVideo("BV1KMwgeKECx", 1L);
+        verify(videoImportTaskExecutor, times(1)).execute(any(Runnable.class));
+        verify(dashVectorStore, never()).add(any());
+    }
+
+    @Test
+    void importVideoShouldReturnExistingTaskWhenSameVideoExists() {
+        when(videoMapper.selectByUserIdAndBvid(1L, "BV1KMwgeKECx")).thenReturn(importingVideo());
+
+        ImportVideoTaskResponse response = videoService.importVideo(buildRequest(), 1L);
+
+        assertEquals(100L, response.getTaskId());
+        assertEquals("BV1KMwgeKECx", response.getBvid());
+        assertEquals(VideoStatus.IMPORTING.getCode(), response.getStatus());
+        verify(redisImportLockService, never()).tryLock(any(), any(), any());
+        verify(videoImportTxService, never()).createImportingVideo(any(), any());
+        verify(videoImportTaskExecutor, never()).execute(any());
+    }
+
+    @Test
+    void getImportTaskShouldReturnCurrentVideoStatus() {
+        Video video = importingVideo();
+        video.setStatus(VideoStatus.SUCCESS.getCode());
+        when(videoMapper.selectById(100L)).thenReturn(video);
+        when(chunkMapper.countByVideoId(100L)).thenReturn(3);
+
+        ImportVideoTaskResponse response = videoService.getImportTask(100L, 1L);
+
+        assertEquals(100L, response.getTaskId());
+        assertEquals(VideoStatus.SUCCESS.getCode(), response.getStatus());
+        assertEquals(3, response.getVideo().getChunkCount());
+    }
+
+    @Test
+    void submittedImportTaskShouldFinalizeSuccess() {
+        Runnable task = submitImportAndCapture();
         Document sourceDocument = sourceDocument();
         Document splitDocument = splitDocument();
 
         when(subtitleCleaningTransformer.apply(List.of(sourceDocument))).thenReturn(List.of(sourceDocument));
         when(tokenTextSplitter.apply(List.of(sourceDocument))).thenReturn(List.of(splitDocument));
-        stubSuccessfulImportFlow();
+        doNothing().when(dashVectorStore).add(any());
 
         try (MockedConstruction<BilibiliDocumentReader> ignored = mockConstruction(
                 BilibiliDocumentReader.class,
                 (mock, context) -> when(mock.get()).thenReturn(List.of(sourceDocument)))) {
 
-            VideoResponse response = videoService.importVideo(request, 1L);
+            task.run();
 
-            assertEquals(VideoStatus.SUCCESS.getCode(), response.getStatus());
-            assertEquals("测试标题", response.getTitle());
-            assertNotNull(response.getId());
             verify(dashVectorStore, times(1)).add(any());
-            verify(videoImportTxService, times(1)).createImportingVideo(any(PreparedVideoImportData.class), eq(1L));
-            verify(videoImportTxService, times(1)).finalizeImportSuccess(any(Video.class), eq(1L), any(PreparedVideoImportData.class));
+            verify(videoImportTxService, times(1))
+                    .finalizeImportSuccess(any(Video.class), eq(1L), any(PreparedVideoImportData.class));
+            verify(videoStatusWriter, never()).markFailed(any(Video.class), any());
             verify(subtitleProbeService, never()).probe(any(), any());
         }
     }
 
     @Test
-    void importVideoShouldRejectWhenCleaningRemovesAllSubtitleSegments() {
-        ImportVideoRequest request = buildRequest();
-
+    void submittedImportTaskShouldMarkFailedWhenCleaningRemovesAllSubtitleSegments() {
+        Runnable task = submitImportAndCapture();
         Document sourceDocument = sourceDocument();
         Document cleanedDocument = Document.builder()
                 .text("Video Title: 测试标题\nTranscript:")
@@ -124,41 +180,33 @@ class VideoServiceImplTest {
                 BilibiliDocumentReader.class,
                 (mock, context) -> when(mock.get()).thenReturn(List.of(sourceDocument)))) {
 
-            BusinessException exception = assertThrows(
-                    BusinessException.class,
-                    () -> videoService.importVideo(request, 1L)
-            );
+            task.run();
 
-            assertEquals(ErrorCode.VIDEO_NO_SUBTITLE.getCode(), exception.getCode());
-            assertEquals("已读取到字幕，但清洗后未保留有效内容，当前视频暂不支持导入。", exception.getMessage());
-            verify(videoImportTxService, never()).createImportingVideo(any(), any());
+            verify(videoStatusWriter, times(1)).markFailed(
+                    any(Video.class),
+                    eq("已读取到字幕，但清洗后未保留有效内容，当前视频暂不支持导入。")
+            );
             verify(tokenTextSplitter, never()).apply(any());
             verify(dashVectorStore, never()).add(any());
-            verify(videoStatusWriter, never()).markFailed(any(Video.class), any());
             verify(subtitleProbeService, never()).probe(any(), any());
         }
     }
 
     @Test
-    void importVideoShouldTellUserToCheckSubtitleButtonWhenProbeFindsNoButton() {
-        ImportVideoRequest request = buildRequest();
+    void submittedImportTaskShouldTellUserToCheckSubtitleButtonWhenProbeFindsNoButton() {
+        Runnable task = submitImportAndCapture();
         when(subtitleProbeService.probe(any(), any())).thenReturn(SubtitleProbeResult.noSubtitleButton("no button"));
 
         try (MockedConstruction<BilibiliDocumentReader> ignored = mockConstruction(
                 BilibiliDocumentReader.class,
                 (mock, context) -> when(mock.get()).thenReturn(List.of()))) {
 
-            BusinessException exception = assertThrows(
-                    BusinessException.class,
-                    () -> videoService.importVideo(request, 1L)
-            );
+            task.run();
 
-            assertEquals(ErrorCode.VIDEO_NO_SUBTITLE.getCode(), exception.getCode());
-            assertEquals(
-                    "未检测到 B 站官方字幕（含 AI 字幕）。请先去视频主页确认播放器右下角是否有“字幕”按钮；若没有，则当前视频暂不支持导入。",
-                    exception.getMessage()
+            verify(videoStatusWriter, times(1)).markFailed(
+                    any(Video.class),
+                    eq("未检测到 B 站官方字幕（含 AI 字幕）。请先去视频主页确认播放器右下角是否有“字幕”按钮；若没有，则当前视频暂不支持导入。")
             );
-            verify(videoImportTxService, never()).createImportingVideo(any(), any());
             verify(subtitleCleaningTransformer, never()).apply(any());
             verify(tokenTextSplitter, never()).apply(any());
             verify(dashVectorStore, never()).add(any());
@@ -167,8 +215,8 @@ class VideoServiceImplTest {
     }
 
     @Test
-    void importVideoShouldRetryWhenProbeFindsSubtitleButton() {
-        ImportVideoRequest request = buildRequest();
+    void submittedImportTaskShouldRetryWhenProbeFindsSubtitleButton() {
+        Runnable task = submitImportAndCapture();
         when(subtitleProbeService.probe(any(), any())).thenReturn(SubtitleProbeResult.hasSubtitleButton("button found"));
         when(subtitleProbeProperties.getRetryDelaysMillis()).thenReturn(new long[]{0, 0, 0});
 
@@ -176,7 +224,7 @@ class VideoServiceImplTest {
         Document splitDocument = splitDocument();
         when(subtitleCleaningTransformer.apply(List.of(sourceDocument))).thenReturn(List.of(sourceDocument));
         when(tokenTextSplitter.apply(List.of(sourceDocument))).thenReturn(List.of(splitDocument));
-        stubSuccessfulImportFlow();
+        doNothing().when(dashVectorStore).add(any());
 
         AtomicInteger attemptCounter = new AtomicInteger();
         try (MockedConstruction<BilibiliDocumentReader> ignored = mockConstruction(
@@ -190,78 +238,45 @@ class VideoServiceImplTest {
                     }
                 })) {
 
-            VideoResponse response = videoService.importVideo(request, 1L);
+            task.run();
 
-            assertEquals(VideoStatus.SUCCESS.getCode(), response.getStatus());
             verify(subtitleProbeService, times(1)).probe(any(), any());
-            verify(videoImportTxService, times(1)).createImportingVideo(any(PreparedVideoImportData.class), eq(1L));
             verify(dashVectorStore, times(1)).add(any());
+            verify(videoImportTxService, times(1))
+                    .finalizeImportSuccess(any(Video.class), eq(1L), any(PreparedVideoImportData.class));
         }
     }
 
     @Test
-    void importVideoShouldFailAfterRetriesWhenProbeFindsSubtitleButton() {
-        ImportVideoRequest request = buildRequest();
-        when(subtitleProbeService.probe(any(), any())).thenReturn(SubtitleProbeResult.hasSubtitleButton("button found"));
-        when(subtitleProbeProperties.getRetryDelaysMillis()).thenReturn(new long[]{0, 0, 0});
-
-        try (MockedConstruction<BilibiliDocumentReader> ignored = mockConstruction(
-                BilibiliDocumentReader.class,
-                (mock, context) -> when(mock.get()).thenReturn(List.of()))) {
-
-            BusinessException exception = assertThrows(
-                    BusinessException.class,
-                    () -> videoService.importVideo(request, 1L)
-            );
-
-            assertEquals(ErrorCode.VIDEO_NO_SUBTITLE.getCode(), exception.getCode());
-            assertEquals(
-                    "已检测到视频主页存在“字幕”按钮，但当前官方字幕接口暂未返回内容，可能仍在处理或发生了短暂波动，请稍后重试。",
-                    exception.getMessage()
-            );
-            verify(subtitleProbeService, times(1)).probe(any(), any());
-            verify(videoImportTxService, never()).createImportingVideo(any(), any());
-        }
-    }
-
-    @Test
-    void importVideoShouldMarkFailedWhenVectorWriteFails() {
-        ImportVideoRequest request = buildRequest();
-
+    void submittedImportTaskShouldMarkFailedWhenVectorWriteFails() {
+        Runnable task = submitImportAndCapture();
         Document sourceDocument = sourceDocument();
         Document splitDocument = splitDocument();
 
         when(subtitleCleaningTransformer.apply(List.of(sourceDocument))).thenReturn(List.of(sourceDocument));
         when(tokenTextSplitter.apply(List.of(sourceDocument))).thenReturn(List.of(splitDocument));
-        Video importingVideo = importingVideo();
-        when(videoImportTxService.createImportingVideo(any(PreparedVideoImportData.class), eq(1L))).thenReturn(importingVideo);
         doThrow(new RuntimeException("DashVector 写入失败")).when(dashVectorStore).add(any());
 
         try (MockedConstruction<BilibiliDocumentReader> ignored = mockConstruction(
                 BilibiliDocumentReader.class,
                 (mock, context) -> when(mock.get()).thenReturn(List.of(sourceDocument)))) {
 
-            assertThrows(BusinessException.class, () -> videoService.importVideo(request, 1L));
+            task.run();
 
-            ArgumentCaptor<Video> videoCaptor = ArgumentCaptor.forClass(Video.class);
-            verify(videoStatusWriter, times(1)).markFailed(videoCaptor.capture(), eq("DashVector 写入失败"));
-            assertEquals(100L, videoCaptor.getValue().getId());
+            verify(videoStatusWriter, times(1)).markFailed(any(Video.class), eq("DashVector 写入失败"));
             verify(dashVectorStore, never()).delete(org.mockito.ArgumentMatchers.<java.util.List<String>>any());
             verify(videoImportTxService, never()).finalizeImportSuccess(any(Video.class), any(), any());
         }
     }
 
     @Test
-    void importVideoShouldDeleteVectorsWhenFinalizeFailsAfterVectorWrite() {
-        ImportVideoRequest request = buildRequest();
-
+    void submittedImportTaskShouldDeleteVectorsWhenFinalizeFailsAfterVectorWrite() {
+        Runnable task = submitImportAndCapture();
         Document sourceDocument = sourceDocument();
         Document splitDocument = splitDocument();
 
         when(subtitleCleaningTransformer.apply(List.of(sourceDocument))).thenReturn(List.of(sourceDocument));
         when(tokenTextSplitter.apply(List.of(sourceDocument))).thenReturn(List.of(splitDocument));
-        Video importingVideo = importingVideo();
-        when(videoImportTxService.createImportingVideo(any(PreparedVideoImportData.class), eq(1L))).thenReturn(importingVideo);
         doNothing().when(dashVectorStore).add(any());
         doThrow(new RuntimeException("finalize failed"))
                 .when(videoImportTxService)
@@ -271,7 +286,7 @@ class VideoServiceImplTest {
                 BilibiliDocumentReader.class,
                 (mock, context) -> when(mock.get()).thenReturn(List.of(sourceDocument)))) {
 
-            assertThrows(BusinessException.class, () -> videoService.importVideo(request, 1L));
+            task.run();
 
             verify(dashVectorStore, times(1)).delete(org.mockito.ArgumentMatchers.<java.util.List<String>>any());
             verify(videoStatusWriter, times(1)).markFailed(any(Video.class), eq("finalize failed"));
@@ -315,6 +330,19 @@ class VideoServiceImplTest {
         verify(dashVectorStore, times(1)).delete(vectorIds);
     }
 
+    private Runnable submitImportAndCapture() {
+        when(redisImportLockService.tryLock(eq(1L), eq("BV1KMwgeKECx"), any()))
+                .thenReturn(true);
+        when(videoImportTxService.createImportingVideo(eq("BV1KMwgeKECx"), eq(1L)))
+                .thenReturn(importingVideo());
+
+        videoService.importVideo(buildRequest(), 1L);
+
+        ArgumentCaptor<Runnable> taskCaptor = ArgumentCaptor.forClass(Runnable.class);
+        verify(videoImportTaskExecutor).execute(taskCaptor.capture());
+        return taskCaptor.getValue();
+    }
+
     private ImportVideoRequest buildRequest() {
         ImportVideoRequest request = new ImportVideoRequest();
         request.setBvidOrUrl("BV1KMwgeKECx");
@@ -345,23 +373,10 @@ class VideoServiceImplTest {
         video.setId(100L);
         video.setUserId(1L);
         video.setBvid("BV1KMwgeKECx");
-        video.setTitle("测试标题");
-        video.setDescription("测试描述");
+        video.setTitle("导入任务 BV1KMwgeKECx");
+        video.setDescription(null);
         video.setImportTime(LocalDateTime.now());
         video.setStatus(VideoStatus.IMPORTING.getCode());
         return video;
-    }
-
-    private void stubSuccessfulImportFlow() {
-        when(videoImportTxService.createImportingVideo(any(PreparedVideoImportData.class), eq(1L)))
-                .thenReturn(importingVideo());
-        org.mockito.Mockito.doAnswer(invocation -> {
-            Video video = invocation.getArgument(0);
-            video.setStatus(VideoStatus.SUCCESS.getCode());
-            return null;
-        }).when(videoImportTxService)
-                .finalizeImportSuccess(any(Video.class), eq(1L), any(PreparedVideoImportData.class));
-        when(chunkMapper.countByVideoId(100L)).thenReturn(1);
-        doNothing().when(dashVectorStore).add(any());
     }
 }

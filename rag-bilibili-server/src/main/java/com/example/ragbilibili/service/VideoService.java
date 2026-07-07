@@ -1,6 +1,7 @@
 package com.example.ragbilibili.service;
 
 import com.example.ragbilibili.dto.request.ImportVideoRequest;
+import com.example.ragbilibili.dto.response.ImportVideoTaskResponse;
 import com.example.ragbilibili.dto.response.VideoResponse;
 import java.util.List;
 
@@ -9,9 +10,14 @@ import java.util.List;
  */
 public interface VideoService {
     /**
-     * 导入视频
+     * 提交视频导入任务
      */
-    VideoResponse importVideo(ImportVideoRequest request, Long userId);
+    ImportVideoTaskResponse importVideo(ImportVideoRequest request, Long userId);
+
+    /**
+     * 获取导入任务状态
+     */
+    ImportVideoTaskResponse getImportTask(Long taskId, Long userId);
 
     /**
      * 获取用户视频列表

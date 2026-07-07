@@ -3,6 +3,7 @@ package com.example.ragbilibili.controller;
 import com.example.ragbilibili.auth.AuthSessionManager;
 import com.example.ragbilibili.common.Result;
 import com.example.ragbilibili.dto.request.ImportVideoRequest;
+import com.example.ragbilibili.dto.response.ImportVideoTaskResponse;
 import com.example.ragbilibili.dto.response.VideoResponse;
 import com.example.ragbilibili.service.VideoService;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -24,8 +25,13 @@ public class VideoController {
     private AuthSessionManager authSessionManager;
 
     @PostMapping
-    public Result<VideoResponse> importVideo(@Valid @RequestBody ImportVideoRequest request) {
+    public Result<ImportVideoTaskResponse> importVideo(@Valid @RequestBody ImportVideoRequest request) {
         return Result.success(videoService.importVideo(request, authSessionManager.currentUserId()));
+    }
+
+    @GetMapping("/import-tasks/{taskId}")
+    public Result<ImportVideoTaskResponse> getImportTask(@PathVariable Long taskId) {
+        return Result.success(videoService.getImportTask(taskId, authSessionManager.currentUserId()));
     }
 
     @GetMapping

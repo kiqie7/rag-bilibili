@@ -15,6 +15,7 @@ import com.example.ragbilibili.exception.ErrorCode;
 import com.example.ragbilibili.mapper.MessageMapper;
 import com.example.ragbilibili.mapper.SessionMapper;
 import com.example.ragbilibili.mapper.VideoMapper;
+import com.example.ragbilibili.redis.RedisUserRateLimiter;
 import com.example.ragbilibili.service.ChatService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
@@ -61,6 +62,9 @@ public class ChatServiceImpl implements ChatService {
     private ObjectMapper objectMapper;
 
     @Autowired
+    private RedisUserRateLimiter redisUserRateLimiter;
+
+    @Autowired
     @Qualifier("taskExecutor")
     private TaskExecutor taskExecutor;
 
@@ -75,6 +79,8 @@ public class ChatServiceImpl implements ChatService {
         if (session == null || !session.getUserId().equals(userId)) {
             throw new BusinessException(ErrorCode.SESSION_NOT_FOUND);
         }
+
+        redisUserRateLimiter.checkChat(userId);
 
         // 2. 保存用户消息
         Message userMessage = new Message();

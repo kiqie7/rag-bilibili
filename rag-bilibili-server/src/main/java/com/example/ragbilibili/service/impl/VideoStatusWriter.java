@@ -17,6 +17,7 @@ import org.springframework.transaction.annotation.Transactional;
  */
 @Component
 public class VideoStatusWriter {
+    private static final int MAX_FAIL_REASON_LENGTH = 500;
 
     @Autowired
     private VideoMapper videoMapper;
@@ -24,7 +25,17 @@ public class VideoStatusWriter {
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void markFailed(Video video, String reason) {
         video.setStatus(VideoStatus.FAILED.getCode());
-        video.setFailReason(reason);
+        video.setFailReason(normalizeReason(reason));
         videoMapper.update(video);
+    }
+
+    private String normalizeReason(String reason) {
+        if (reason == null || reason.isBlank()) {
+            return "导入任务执行失败";
+        }
+        if (reason.length() <= MAX_FAIL_REASON_LENGTH) {
+            return reason;
+        }
+        return reason.substring(0, MAX_FAIL_REASON_LENGTH);
     }
 }

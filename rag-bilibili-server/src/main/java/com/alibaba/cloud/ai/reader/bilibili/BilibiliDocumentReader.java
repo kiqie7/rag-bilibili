@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
 
@@ -37,19 +38,30 @@ public class BilibiliDocumentReader implements DocumentReader {
     private final List<BilibiliResource> bilibiliResourceList;
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
+    private final BilibiliVideoInfoCache videoInfoCache;
 
     public BilibiliDocumentReader(BilibiliResource bilibiliResource) {
+        this(bilibiliResource, null);
+    }
+
+    public BilibiliDocumentReader(BilibiliResource bilibiliResource, BilibiliVideoInfoCache videoInfoCache) {
         this.bilibiliResource = bilibiliResource;
         this.bilibiliResourceList = null;
         this.objectMapper = new ObjectMapper();
         this.httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
+        this.videoInfoCache = videoInfoCache;
     }
 
     public BilibiliDocumentReader(List<BilibiliResource> bilibiliResourceList) {
+        this(bilibiliResourceList, null);
+    }
+
+    public BilibiliDocumentReader(List<BilibiliResource> bilibiliResourceList, BilibiliVideoInfoCache videoInfoCache) {
         this.bilibiliResource = null;
         this.bilibiliResourceList = bilibiliResourceList;
         this.objectMapper = new ObjectMapper();
         this.httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
+        this.videoInfoCache = videoInfoCache;
     }
 
     @Override
@@ -69,9 +81,9 @@ public class BilibiliDocumentReader implements DocumentReader {
     private List<Document> readResource(BilibiliResource resource) {
         try {
             String bvid = resource.getBvid();
-            JsonNode videoData = parseJson(sendGet(resource, API_VIDEO_INFO + "?bvid=" + encode(bvid))).path("data");
-            String title = videoData.path("title").asText("");
-            String description = videoData.path("desc").asText("");
+            BilibiliVideoInfo videoInfo = getVideoInfo(resource, bvid);
+            String title = videoInfo.getTitle();
+            String description = videoInfo.getDescription();
 
             JsonNode pageData = parseJson(sendGet(resource, API_PAGE_LIST + "?bvid=" + encode(bvid))).path("data");
             if (!pageData.isArray() || pageData.isEmpty()) {
@@ -107,6 +119,26 @@ public class BilibiliDocumentReader implements DocumentReader {
             log.error("Failed to read bilibili video: {}", resource.getBvid(), ex);
             throw new RuntimeException("Failed to read bilibili video: " + resource.getBvid(), ex);
         }
+    }
+
+    private BilibiliVideoInfo getVideoInfo(BilibiliResource resource, String bvid) throws IOException, InterruptedException {
+        if (videoInfoCache != null) {
+            Optional<BilibiliVideoInfo> cachedVideoInfo = videoInfoCache.get(bvid);
+            if (cachedVideoInfo.isPresent()) {
+                return cachedVideoInfo.get();
+            }
+        }
+
+        JsonNode videoData = parseJson(sendGet(resource, API_VIDEO_INFO + "?bvid=" + encode(bvid))).path("data");
+        BilibiliVideoInfo videoInfo = new BilibiliVideoInfo(
+                videoData.path("title").asText(""),
+                videoData.path("desc").asText("")
+        );
+
+        if (videoInfoCache != null) {
+            videoInfoCache.put(bvid, videoInfo);
+        }
+        return videoInfo;
     }
 
     private String fetchSubtitleTranscript(BilibiliResource resource, String bvid, long cid) throws IOException, InterruptedException {

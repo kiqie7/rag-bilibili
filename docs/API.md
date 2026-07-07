@@ -104,7 +104,50 @@ POST /api/videos
 }
 ```
 
-响应 data：`VideoResponse`
+提交导入任务后立即返回，响应 data：`ImportVideoTaskResponse`。
+
+响应示例：
+```json
+{
+  "taskId": 1,
+  "videoId": 1,
+  "bvid": "BV1DCfsBKExV",
+  "status": "IMPORTING",
+  "failReason": null,
+  "createTime": "2026-05-12 10:00:00",
+  "video": {
+    "id": 1,
+    "bvid": "BV1DCfsBKExV",
+    "title": "导入任务 BV1DCfsBKExV",
+    "description": null,
+    "chunkCount": 0,
+    "importTime": "2026-05-12 10:00:00",
+    "status": "IMPORTING",
+    "failReason": null
+  }
+}
+```
+
+后端会立即创建导入任务，并在线程池中异步执行字幕读取、清洗、向量写入和落库。`taskId` 当前等同于后台创建的视频记录 ID，可用于轮询导入状态。
+
+同一登录用户对同一 BV 重复提交导入时，后端使用 Redis 导入锁做幂等控制：如果已有导入任务或视频记录，返回当前 `ImportVideoTaskResponse`，不会重复解析、向量化或入库。视频导入属于高成本接口，短时间频繁请求可能返回 `1006`。
+
+兼容性影响：旧调用方如果依赖 `POST /api/videos` 返回 `VideoResponse` 或返回时导入已经完成，需要改为读取 `taskId` 并轮询任务状态。
+
+### 获取导入任务状态
+
+```
+GET /api/videos/import-tasks/{taskId}
+```
+
+需要登录。`taskId` 为导入请求返回的任务 ID。
+
+响应 data：`ImportVideoTaskResponse`
+
+状态流转：
+
+- 成功后可通过 `GET /api/videos` 或 `GET /api/videos/{id}` 看到 `status = "SUCCESS"`、真实标题、简介和分片数。
+- 失败后状态变为 `FAILED`，`failReason` 写入失败原因。
 
 ### 获取视频列表
 
@@ -209,6 +252,8 @@ POST /api/sessions/{sessionId}/messages/stream
 
 响应类型：`text/event-stream`
 
+AI 问答属于高成本接口，后端按登录用户维度做 Redis 限流，短时间频繁请求可能返回 `1006`。
+
 #### SSE 事件
 
 **开始事件**
@@ -268,6 +313,31 @@ data: {"type":"error","message":"错误信息"}
 ```
 
 `status`：`IMPORTING` / `SUCCESS` / `FAILED`
+
+### ImportVideoTaskResponse
+
+```json
+{
+  "taskId": 1,
+  "videoId": 1,
+  "bvid": "BV1DCfsBKExV",
+  "status": "IMPORTING",
+  "failReason": null,
+  "createTime": "2026-05-12 10:00:00",
+  "video": {
+    "id": 1,
+    "bvid": "BV1DCfsBKExV",
+    "title": "视频标题",
+    "description": "视频简介",
+    "chunkCount": 48,
+    "importTime": "2026-05-12 10:00:00",
+    "status": "SUCCESS",
+    "failReason": null
+  }
+}
+```
+
+`taskId` 当前等同于 `videoId`。前端轮询时以 `status` 判断任务是否结束：`IMPORTING` 继续轮询，`SUCCESS` 跳转视频列表，`FAILED` 展示 `failReason`。
 
 ### SessionResponse
 
