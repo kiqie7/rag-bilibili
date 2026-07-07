@@ -10,6 +10,7 @@ import java.time.Duration;
 @Component
 @ConfigurationProperties(prefix = "rag.redis")
 public class RagRedisProperties {
+    private boolean localFallbackEnabled = true;
     private Duration videoImportLockTtl = Duration.ofHours(2);
     private Duration videoInfoCacheTtl = Duration.ofHours(24);
     private RateLimit videoImportRateLimit = new RateLimit(3, Duration.ofMinutes(1));

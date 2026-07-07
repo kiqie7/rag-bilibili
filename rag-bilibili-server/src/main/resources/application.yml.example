@@ -81,7 +81,11 @@ register:
   enabled: true
 
 rag:
+  chat-retrieval:
+    top-k: 5
+    similarity-threshold: 0.5
   redis:
+    local-fallback-enabled: true
     video-import-lock-ttl: 2h
     video-info-cache-ttl: 24h
     video-import-rate-limit:

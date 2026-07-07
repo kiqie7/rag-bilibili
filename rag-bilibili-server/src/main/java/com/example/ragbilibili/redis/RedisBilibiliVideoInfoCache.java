@@ -28,7 +28,13 @@ public class RedisBilibiliVideoInfoCache implements BilibiliVideoInfoCache {
 
     @Override
     public Optional<BilibiliVideoInfo> get(String bvid) {
-        String cached = stringRedisTemplate.opsForValue().get(key(bvid));
+        String cached;
+        try {
+            cached = stringRedisTemplate.opsForValue().get(key(bvid));
+        } catch (Exception e) {
+            log.warn("Failed to read bilibili video info cache: bvid={}, cause={}", bvid, e.getMessage());
+            return Optional.empty();
+        }
         if (cached == null || cached.isBlank()) {
             return Optional.empty();
         }
