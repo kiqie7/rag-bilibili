@@ -1,5 +1,6 @@
 package com.example.ragbilibili.service.impl;
 
+import com.example.ragbilibili.config.ChatRetrievalProperties;
 import com.example.ragbilibili.vectorstore.dashvector.DashVectorStore;
 import com.example.ragbilibili.dto.sse.SseContentEvent;
 import com.example.ragbilibili.dto.sse.SseEndEvent;
@@ -65,10 +66,12 @@ public class ChatServiceImpl implements ChatService {
     private RedisUserRateLimiter redisUserRateLimiter;
 
     @Autowired
+    private ChatRetrievalProperties chatRetrievalProperties;
+
+    @Autowired
     @Qualifier("taskExecutor")
     private TaskExecutor taskExecutor;
 
-    private static final int TOP_K = 5;
     private static final long SSE_TIMEOUT = 60000L;
     private static final int MAX_HISTORY = 10;
 
@@ -209,6 +212,10 @@ public class ChatServiceImpl implements ChatService {
      */
     private List<Document> retrieveRelevantDocuments(Session session, String query, Long userId) {
         FilterExpressionBuilder filterExpressionBuilder = new FilterExpressionBuilder();
+        SearchRequest.Builder requestBuilder = SearchRequest.builder()
+                .query(query)
+                .topK(chatRetrievalProperties.getTopK())
+                .similarityThreshold(chatRetrievalProperties.getSimilarityThreshold());
 
         if (session.getSessionType().equals(SessionType.SINGLE_VIDEO.getCode())) {
             Video video = videoMapper.selectById(session.getVideoId());
@@ -216,25 +223,30 @@ public class ChatServiceImpl implements ChatService {
                 return List.of();
             }
 
-            return dashVectorStore.similaritySearch(
-                    SearchRequest.builder()
-                            .query(query)
-                            .topK(TOP_K)
-                            .similarityThreshold(0.0)
-                            .filterExpression(
-                                    filterExpressionBuilder.and(
-                                            filterExpressionBuilder.eq("userId", userId),
-                                            filterExpressionBuilder.eq("bvid", video.getBvid())
-                                    ).build()
-                            )
-                            .build()
-            );
+            var filterExpression = filterExpressionBuilder.and(
+                    filterExpressionBuilder.eq("userId", userId),
+                    filterExpressionBuilder.eq("bvid", video.getBvid())
+            ).build();
+            SearchRequest searchRequest = requestBuilder
+                    .filterExpression(filterExpression)
+                    .build();
+            List<Document> documents = dashVectorStore.similaritySearch(searchRequest);
+            if (documents.isEmpty() && chatRetrievalProperties.getSimilarityThreshold() > 0) {
+                log.info("单视频检索按阈值未命中，改用同视频范围无阈值重试: userId={}, bvid={}, threshold={}",
+                        userId, video.getBvid(), chatRetrievalProperties.getSimilarityThreshold());
+                documents = dashVectorStore.similaritySearch(
+                        SearchRequest.builder()
+                                .query(query)
+                                .topK(chatRetrievalProperties.getTopK())
+                                .similarityThreshold(0.0d)
+                                .filterExpression(filterExpression)
+                                .build()
+                );
+            }
+            return documents;
         } else {
             return dashVectorStore.similaritySearch(
-                    SearchRequest.builder()
-                            .query(query)
-                            .topK(TOP_K)
-                            .similarityThreshold(0.0)
+                    requestBuilder
                             .filterExpression(filterExpressionBuilder.eq("userId", userId).build())
                             .build()
             );
@@ -250,11 +262,24 @@ public class ChatServiceImpl implements ChatService {
         }
 
         StringBuilder context = new StringBuilder();
-        context.append("以下是相关的视频内容：\n\n");
+        context.append("以下是通过向量检索召回的相关视频字幕片段，请把它们视为回答依据：\n\n");
 
         for (int i = 0; i < documents.size(); i++) {
             Document doc = documents.get(i);
-            context.append(String.format("[片段 %d]\n", i + 1));
+            context.append(String.format("[片段 %d", i + 1));
+            Object score = doc.getMetadata().get("score");
+            Object bvid = doc.getMetadata().get("bvid");
+            Object chunkIndex = doc.getMetadata().get("chunkIndex");
+            if (score instanceof Number number) {
+                context.append(String.format(" | 相似度 %.3f", number.doubleValue()));
+            }
+            if (bvid != null) {
+                context.append(" | BV号 ").append(bvid);
+            }
+            if (chunkIndex != null) {
+                context.append(" | chunk ").append(chunkIndex);
+            }
+            context.append("]\n");
             context.append(doc.getText());
             context.append("\n\n");
         }
@@ -285,14 +310,14 @@ public class ChatServiceImpl implements ChatService {
      */
     private String buildSystemPrompt(String context) {
         return String.format(
-                "你是一个基于B站视频内容的智能问答助手。\n\n" +
-                "你的任务是根据提供的视频内容片段，准确、详细地回答用户的问题。\n\n" +
-                "注意事项：\n" +
-                "1. 仅基于提供的视频内容回答问题\n" +
-                "2. 如果视频内容中没有相关信息，请明确告知用户\n" +
-                "3. 回答要准确、简洁、有条理\n" +
-                "4. 可以引用具体的片段内容来支持你的回答\n\n" +
-                "%s",
+                "你是一个基于 B 站视频字幕的 RAG 问答助手。\n\n" +
+                "回答规则：\n" +
+                "1. 优先且主要依据下方召回的字幕片段回答，不能把片段中没有的信息当作视频原文事实。\n" +
+                "2. 如果召回片段不足以回答问题，直接说明“召回的字幕片段中没有足够信息”，不要编造细节。\n" +
+                "3. 可以结合对话历史理解用户追问，但不得让历史内容覆盖当前召回字幕的证据边界。\n" +
+                "4. 回答应简洁、有条理；涉及依据时标明对应片段编号，例如“根据片段 2”。\n" +
+                "5. 如果需要基于常识做推断，必须明确标注这是推断，并与字幕原文事实分开。\n\n" +
+                "召回字幕片段：\n%s",
                 context
         );
     }

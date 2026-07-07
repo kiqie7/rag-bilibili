@@ -1,18 +1,33 @@
 package com.example.ragbilibili.service.impl;
 
+import com.example.ragbilibili.config.ChatRetrievalProperties;
 import com.example.ragbilibili.entity.Message;
+import com.example.ragbilibili.entity.Session;
+import com.example.ragbilibili.entity.Video;
 import com.example.ragbilibili.enums.MessageRole;
+import com.example.ragbilibili.enums.SessionType;
+import com.example.ragbilibili.mapper.VideoMapper;
+import com.example.ragbilibili.vectorstore.dashvector.DashVectorStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.document.Document;
+import org.springframework.ai.vectorstore.SearchRequest;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.lang.reflect.Method;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * ChatServiceImpl.buildMessageHistory() 的单元测试。
@@ -42,6 +57,9 @@ class ChatServiceImplTest {
      * 声明为字段是为了避免每个测试方法重复获取。
      */
     private Method buildMessageHistory;
+    private Method retrieveRelevantDocuments;
+    private Method buildContext;
+    private Method buildSystemPrompt;
 
     /**
      * 每个测试方法执行前初始化：
@@ -56,6 +74,13 @@ class ChatServiceImplTest {
                 "buildMessageHistory", List.class, Long.class);
         // setAccessible(true) 允许在类外部调用私有方法
         buildMessageHistory.setAccessible(true);
+        retrieveRelevantDocuments = ChatServiceImpl.class.getDeclaredMethod(
+                "retrieveRelevantDocuments", Session.class, String.class, Long.class);
+        retrieveRelevantDocuments.setAccessible(true);
+        buildContext = ChatServiceImpl.class.getDeclaredMethod("buildContext", List.class);
+        buildContext.setAccessible(true);
+        buildSystemPrompt = ChatServiceImpl.class.getDeclaredMethod("buildSystemPrompt", String.class);
+        buildSystemPrompt.setAccessible(true);
     }
 
     /**
@@ -70,6 +95,11 @@ class ChatServiceImplTest {
             List<Message> messages, Long excludeId) throws Exception {
         return (List<org.springframework.ai.chat.messages.Message>)
                 buildMessageHistory.invoke(chatService, messages, excludeId);
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Document> invokeRetrieveRelevantDocuments(Session session, String query, Long userId) throws Exception {
+        return (List<Document>) retrieveRelevantDocuments.invoke(chatService, session, query, userId);
     }
 
     /**
@@ -182,5 +212,129 @@ class ChatServiceImplTest {
         assertThat(result.get(0).getText()).isEqualTo("第一条");
         assertThat(result.get(1).getText()).isEqualTo("第二条");
         assertThat(result.get(2).getText()).isEqualTo("第三条");
+    }
+
+    @Test
+    void retrieveRelevantDocuments_usesConfiguredTopKAndSimilarityThreshold() throws Exception {
+        DashVectorStore dashVectorStore = mock(DashVectorStore.class);
+        VideoMapper videoMapper = mock(VideoMapper.class);
+        ChatRetrievalProperties properties = new ChatRetrievalProperties();
+        properties.setTopK(8);
+        properties.setSimilarityThreshold(0.62d);
+        ReflectionTestUtils.setField(chatService, "dashVectorStore", dashVectorStore);
+        ReflectionTestUtils.setField(chatService, "videoMapper", videoMapper);
+        ReflectionTestUtils.setField(chatService, "chatRetrievalProperties", properties);
+        when(dashVectorStore.similaritySearch(any(SearchRequest.class))).thenReturn(List.of());
+
+        Session session = new Session();
+        session.setSessionType(SessionType.ALL_VIDEOS.getCode());
+
+        invokeRetrieveRelevantDocuments(session, "如何理解这段内容？", 10L);
+
+        org.mockito.ArgumentCaptor<SearchRequest> captor =
+                org.mockito.ArgumentCaptor.forClass(SearchRequest.class);
+        verify(dashVectorStore).similaritySearch(captor.capture());
+        SearchRequest request = captor.getValue();
+        assertThat(request.getTopK()).isEqualTo(8);
+        assertThat(request.getSimilarityThreshold()).isEqualTo(0.62d);
+        assertThat(request.getFilterExpression()).isNotNull();
+    }
+
+    @Test
+    void retrieveRelevantDocuments_singleVideoAddsVideoFilter() throws Exception {
+        DashVectorStore dashVectorStore = mock(DashVectorStore.class);
+        VideoMapper videoMapper = mock(VideoMapper.class);
+        ReflectionTestUtils.setField(chatService, "dashVectorStore", dashVectorStore);
+        ReflectionTestUtils.setField(chatService, "videoMapper", videoMapper);
+        ChatRetrievalProperties properties = new ChatRetrievalProperties();
+        properties.setSimilarityThreshold(0.0d);
+        ReflectionTestUtils.setField(chatService, "chatRetrievalProperties", properties);
+        when(dashVectorStore.similaritySearch(any(SearchRequest.class))).thenReturn(List.of());
+
+        Session session = new Session();
+        session.setSessionType(SessionType.SINGLE_VIDEO.getCode());
+        session.setVideoId(20L);
+        Video video = new Video();
+        video.setBvid("BV1abc");
+        when(videoMapper.selectById(20L)).thenReturn(video);
+
+        invokeRetrieveRelevantDocuments(session, "视频里怎么说？", 10L);
+
+        org.mockito.ArgumentCaptor<SearchRequest> captor =
+                org.mockito.ArgumentCaptor.forClass(SearchRequest.class);
+        verify(dashVectorStore).similaritySearch(captor.capture());
+        assertThat(captor.getValue().getFilterExpression().toString())
+                .contains("userId")
+                .contains("bvid");
+    }
+
+    @Test
+    void retrieveRelevantDocuments_singleVideoRetriesWithoutThresholdWhenNoMatch() throws Exception {
+        DashVectorStore dashVectorStore = mock(DashVectorStore.class);
+        VideoMapper videoMapper = mock(VideoMapper.class);
+        ChatRetrievalProperties properties = new ChatRetrievalProperties();
+        properties.setTopK(5);
+        properties.setSimilarityThreshold(0.5d);
+        ReflectionTestUtils.setField(chatService, "dashVectorStore", dashVectorStore);
+        ReflectionTestUtils.setField(chatService, "videoMapper", videoMapper);
+        ReflectionTestUtils.setField(chatService, "chatRetrievalProperties", properties);
+
+        Document document = Document.builder()
+                .text("视频主要讨论人民群众为什么不完全信任人民法院。")
+                .metadata(new HashMap<>())
+                .build();
+        when(dashVectorStore.similaritySearch(any(SearchRequest.class)))
+                .thenReturn(List.of())
+                .thenReturn(List.of(document));
+
+        Session session = new Session();
+        session.setSessionType(SessionType.SINGLE_VIDEO.getCode());
+        session.setVideoId(20L);
+        Video video = new Video();
+        video.setBvid("BV1SfMu6AEif");
+        when(videoMapper.selectById(20L)).thenReturn(video);
+
+        List<Document> result = invokeRetrieveRelevantDocuments(session, "这个视频讲了什么", 10L);
+
+        assertThat(result).containsExactly(document);
+        org.mockito.ArgumentCaptor<SearchRequest> captor =
+                org.mockito.ArgumentCaptor.forClass(SearchRequest.class);
+        verify(dashVectorStore, times(2)).similaritySearch(captor.capture());
+        assertThat(captor.getAllValues().get(0).getSimilarityThreshold()).isEqualTo(0.5d);
+        assertThat(captor.getAllValues().get(1).getSimilarityThreshold()).isEqualTo(0.0d);
+        assertThat(captor.getAllValues().get(1).getFilterExpression().toString())
+                .contains("userId")
+                .contains("bvid");
+    }
+
+    @Test
+    void buildContextIncludesRetrievedScoreAndChunkMetadata() throws Exception {
+        Document document = Document.builder()
+                .text("这里是召回字幕")
+                .metadata(new HashMap<>())
+                .metadata("score", 0.7832d)
+                .metadata("bvid", "BV1abc")
+                .metadata("chunkIndex", 3)
+                .build();
+
+        String context = (String) buildContext.invoke(chatService, List.of(document));
+
+        assertThat(context)
+                .contains("召回的相关视频字幕片段")
+                .contains("相似度 0.783")
+                .contains("BV号 BV1abc")
+                .contains("chunk 3")
+                .contains("这里是召回字幕");
+    }
+
+    @Test
+    void buildSystemPromptRequiresGroundingInRetrievedSubtitles() throws Exception {
+        String prompt = (String) buildSystemPrompt.invoke(chatService, "片段内容");
+
+        assertThat(prompt)
+                .contains("优先且主要依据下方召回的字幕片段回答")
+                .contains("召回的字幕片段中没有足够信息")
+                .contains("不得让历史内容覆盖当前召回字幕的证据边界")
+                .contains("片段内容");
     }
 }
