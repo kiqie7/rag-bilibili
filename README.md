@@ -4,20 +4,23 @@
 
 当前仓库采用前后端分离结构：
 
-- `rag-bilibili-server`：Spring Boot 后端，负责用户认证、视频导入、向量检索、会话管理与 SSE 流式问答
-- `rag-bilibili-front`：Vue 3 前端，负责登录注册、视频导入、会话管理与对话界面
+- `rag-bilibili-server`：Spring Boot 后端，负责用户认证、异步视频导入、向量检索、会话管理、Redis 幂等/限流/缓存与 SSE 流式问答
+- `rag-bilibili-front`：Vue 3 前端，负责登录注册、导入任务轮询、视频导入状态展示、会话管理与对话界面
 
 ## 核心能力
 
 - 用户注册、登录、Sa-Token 鉴权
 - 导入 B 站视频字幕内容，支持输入 BV 号或包含 BV 的视频 URL
+- 导入请求异步执行，前端通过任务接口轮询 `IMPORTING` / `SUCCESS` / `FAILED` 状态
 - 自动切分文本并写入 DashVector 向量库
 - 管理视频库、查看导入状态与失败原因
 - 创建两类问答会话
 - `SINGLE_VIDEO`：仅检索单个视频
 - `ALL_VIDEOS`：检索当前用户导入的全部视频
+- 单视频检索按阈值无结果时，会在同视频范围内降低阈值重试，减少误报“无相关内容”
 - 基于 SSE 的流式问答输出
 - 会话与消息历史持久化
+- Redis 支持导入幂等锁、用户维度限流和 B 站视频元数据缓存；连接异常时默认启用进程内本地降级
 
 ## 技术栈
 
@@ -32,6 +35,8 @@
 - MySQL
 - Flyway
 - Sa-Token
+- Redis
+- Bucket4j
 
 ### 前端
 
@@ -48,10 +53,10 @@
 用户输入 BV 号 / 视频 URL
         |
         v
-后端读取 B 站字幕与元数据
+后端解析 BV 号并执行 Redis 幂等 / 限流
         |
         v
-字幕按钮探测 / 有限重试 -> 清洗与分片 -> 短事务创建 IMPORTING 视频 -> DashVector 写入向量 -> 短事务保存 chunk / mapping 并更新 SUCCESS
+短事务创建 IMPORTING 视频 -> 后台任务读取字幕与元数据 -> 字幕按钮探测 / 有限重试 -> 清洗与分片 -> DashVector 写入向量 -> 短事务保存 chunk / mapping 并更新 SUCCESS
         |
         v
 失败时补偿删除向量并更新 FAILED
@@ -115,21 +120,31 @@ rag-bilibili-front/src/
 - Node.js 18+
 - npm 9+
 - MySQL 8.0+
+- Redis 6+（推荐；连接失败时默认启用本地降级，单机开发可先不启动）
 - OpenAI 兼容模型服务
 - 阿里云 DashScope API Key
 - 阿里云 DashVector Collection
 
 ## 后端配置
 
-后端默认配置文件为 [application.yml](./rag-bilibili-server/src/main/resources/application.yml)。
+后端可追踪配置模板为 [application.yml.example](./rag-bilibili-server/src/main/resources/application.yml.example)。本地运行前建议复制为被 Git 忽略的 `application.yml`：
 
-当前默认端口与主要依赖如下：
+```powershell
+cd rag-bilibili-server
+Copy-Item src/main/resources/application.yml.example src/main/resources/application.yml
+```
+
+当前模板默认端口与主要依赖如下：
 
 - 服务端口：`8080`
 - 数据库：`rag_bilibili`
 - DashScope Embedding 模型：`text-embedding-v4`
-- OpenAI 兼容聊天模型：`deepseek-v3.2`
-- DashVector Collection：`bilibili`
+- OpenAI 兼容聊天模型：`gpt-3.5-turbo`
+- DashVector Collection：`rag_bilibili`
+- Redis：`127.0.0.1:6379`，默认数据库 `0`
+- 导入限流：每用户 `3 次 / 1 分钟`
+- 聊天限流：每用户 `10 次 / 1 分钟`
+- 检索参数：`top-k = 5`，`similarity-threshold = 0.5`
 
 ### 1. 配置数据库
 
@@ -138,16 +153,18 @@ rag-bilibili-front/src/
 ```yaml
 spring:
   datasource:
-    url: jdbc:mysql://127.0.0.1:3306/rag_bilibili?createDatabaseIfNotExist=true&useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai
-    username: ${DB_USERNAME:root}
-    password: ${DB_PASSWORD:root}
+    url: jdbc:mysql://localhost:3306/rag_bilibili?createDatabaseIfNotExist=true&useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai
+    username: root
+    password: your_password_here
 ```
 
-你可以直接修改 [application.yml](./rag-bilibili-server/src/main/resources/application.yml)，或者通过环境变量覆盖：
+你可以在本地 `application.yml` 中修改数据库账号密码：
 
-```powershell
-$env:DB_USERNAME="root"
-$env:DB_PASSWORD="your_password"
+```yaml
+spring:
+  datasource:
+    username: root
+    password: your_password
 ```
 
 数据库表由 Flyway 自动初始化，当前核心表包括：
@@ -174,10 +191,30 @@ $env:DASHVECTOR_ENDPOINT="your_dashvector_endpoint"
 说明：
 
 - `OPENAI_BASE_URL` 需要指向 OpenAI 兼容接口地址
-- 聊天模型名、Embedding 模型名、DashVector collection 名都可以在 [application.yml](./rag-bilibili-server/src/main/resources/application.yml) 中调整
+- 聊天模型名、Embedding 模型名、DashVector collection 名都可以在本地 `application.yml` 中调整
 - DashVector collection 的向量维度需要与 Embedding 模型维度一致，当前配置为 `1024`
 
-### 3. 启动后端
+### 3. 配置 Redis（推荐）
+
+Redis 用于导入幂等锁、视频元数据缓存以及导入/聊天限流。模板默认配置如下：
+
+```yaml
+spring:
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      database: ${REDIS_DATABASE:0}
+
+rag:
+  redis:
+    local-fallback-enabled: true
+```
+
+`local-fallback-enabled` 为 `true` 时，Redis 连接失败会降级到进程内锁/限流或跳过缓存读取，适合本地开发；生产环境仍建议部署可用 Redis，避免多实例下幂等和限流只在单进程内生效。
+
+### 4. 启动后端
 
 ```powershell
 cd rag-bilibili-server
@@ -190,7 +227,7 @@ mvn spring-boot:run
 http://localhost:8080
 ```
 
-### 4. 安装字幕探测依赖
+### 5. 安装字幕探测依赖
 
 字幕探测能力依赖仓库根目录下的 `subtitle-probe` 脚本，该脚本会由后端在导入失败后拉起 Node.js + Playwright 做页面字幕按钮探测。
 
@@ -242,7 +279,7 @@ Vite 开发服务器会把 `/api/*` 代理到 `VITE_PROXY_TARGET`，默认是 `h
 2. 进入 `http://localhost:5173`，注册并登录。
 3. 在“导入视频”页面输入 BV 号或视频 URL。
 4. 填写 B 站访问凭证：`SESSDATA`、`bili_jct`、`buvid3`。
-5. 等待导入完成后，在“视频列表”中查看状态。
+5. 提交后前端会轮询导入任务；任务成功会跳转到“视频列表”，导入中任务也会在列表中自动刷新。
 6. 创建单视频会话或全视频会话。
 7. 在聊天页发起问题，查看基于检索结果的流式回答。
 
@@ -268,6 +305,7 @@ Vite 开发服务器会把 `/api/*` 代理到 `VITE_PROXY_TARGET`，默认是 `h
 - `POST /api/auth/logout`
 - `GET /api/auth/current`
 - `POST /api/videos`
+- `GET /api/videos/import-tasks/{taskId}`
 - `GET /api/videos`
 - `GET /api/videos/{id}`
 - `DELETE /api/videos/{id}`
@@ -296,9 +334,11 @@ Vite 开发服务器会把 `/api/*` 代理到 `VITE_PROXY_TARGET`，默认是 `h
 ## 当前实现说明
 
 - 认证链路使用 Sa-Token，前端仍通过 `Authorization: Bearer <token>` 传递 token
-- 当前未接 Redis，登录态使用默认进程内存储；后端重启后用户需要重新登录
+- 当前已接入 Redis：用于导入锁、用户限流和 B 站视频元数据缓存；Redis 连接异常时默认使用本地降级，登录态仍按 Sa-Token 当前配置以进程内会话为主
 - 视频导入依赖 B 站官方字幕能力；页面无字幕按钮时会直接提示不支持读取，页面有字幕按钮但元数据暂未就绪时会自动重试
+- 视频导入接口提交后立即返回 `ImportVideoTaskResponse`，后台线程池继续执行实际导入，前端通过 `GET /api/videos/import-tasks/{taskId}` 轮询状态
 - 导入链路采用“事务外准备 + 短事务落库 + 失败补偿”三段式结构，向量已写入但数据库 finalize 失败时会补偿删除脏向量
+- 单视频会话检索如果按配置相似度阈值未命中，会保留同用户同 BV 过滤条件并以 `0.0` 阈值重试一次
 - 注册开关由后端配置项 `register.enabled` 控制，默认开启
 - 仓库内部分历史文档与当前代码实现存在少量差异，建议以实际工程配置与源码为准
 

@@ -132,6 +132,8 @@ POST /api/videos
 
 同一登录用户对同一 BV 重复提交导入时，后端使用 Redis 导入锁做幂等控制：如果已有导入任务或视频记录，返回当前 `ImportVideoTaskResponse`，不会重复解析、向量化或入库。视频导入属于高成本接口，短时间频繁请求可能返回 `1006`。
 
+如果 Redis 连接异常且 `rag.redis.local-fallback-enabled=true`，后端会退回进程内导入锁和限流；该降级只保证当前应用实例内有效，多实例部署时仍应保证 Redis 可用。
+
 兼容性影响：旧调用方如果依赖 `POST /api/videos` 返回 `VideoResponse` 或返回时导入已经完成，需要改为读取 `taskId` 并轮询任务状态。
 
 ### 获取导入任务状态
@@ -253,6 +255,8 @@ POST /api/sessions/{sessionId}/messages/stream
 响应类型：`text/event-stream`
 
 AI 问答属于高成本接口，后端按登录用户维度做 Redis 限流，短时间频繁请求可能返回 `1006`。
+
+单视频会话检索时，后端先按 `rag.chat-retrieval.similarity-threshold` 检索；如果结果为空且阈值大于 `0`，会保留当前用户和目标 BV 过滤条件，并以 `0.0` 阈值重试一次。
 
 #### SSE 事件
 
